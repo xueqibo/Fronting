@@ -1,0 +1,16 @@
+.DS_Store
+.venv/
+.venv-cpu/
+.env
+__pycache__/
+*.py[cod]
+.cache/
+.ruff_cache/
+.pytest_cache/
+third_party/
+runs/
+*.pt
+*.safetensors
+*.nsys-rep
+*.sqlite*
+*.log

@@ -1,0 +1,256 @@
+--- a/include/flashinfer/attention/prefill.cuh
++++ b/include/flashinfer/attention/prefill.cuh
+@@ -1591,12 +1591,16 @@
+   }
+ }
+ 
++#include "blasst_helpers.cuh"
++
++#include "our_candidates.cuh"
++
+ template <typename KTraits>
+ __device__ __forceinline__ void update_mdo_states(
+     typename KTraits::AttentionVariant variant,
+     typename KTraits::DTypeQKAccum (*s_frag)[KTraits::NUM_MMA_KV][8],
+     float (*o_frag)[KTraits::NUM_MMA_D_VO_TILE][8], typename KTraits::DTypeQKAccum (*m)[2],
+-    float (*d)[2]) {
++    float (*d)[2], float (*blasst_max)[2] = nullptr) {
+   using DTypeQKAccum = typename KTraits::DTypeQKAccum;
+   using AttentionVariant = typename KTraits::AttentionVariant;
+   constexpr bool use_softmax = AttentionVariant::use_softmax;
+@@ -1609,6 +1613,10 @@
+ #pragma unroll
+         for (uint32_t j = 0; j < 2; ++j) {
+           float m_prev = m[mma_q][j];
++          if constexpr (has_blasst_stats_v<AttentionVariant>) {
++            if (blasst_max != nullptr) {
++              m[mma_q][j] = blasst_max[mma_q][j];
++            } else {
+ #pragma unroll
+           for (uint32_t mma_kv = 0; mma_kv < KTraits::NUM_MMA_KV; ++mma_kv) {
+             float m_local =
+@@ -1618,6 +1626,18 @@
+           }
+           m[mma_q][j] = max(m[mma_q][j], math::shfl_xor_sync(m[mma_q][j], 0x2));
+           m[mma_q][j] = max(m[mma_q][j], math::shfl_xor_sync(m[mma_q][j], 0x1));
++            }
++          } else {
++#pragma unroll
++          for (uint32_t mma_kv = 0; mma_kv < KTraits::NUM_MMA_KV; ++mma_kv) {
++            float m_local =
++                max(max(s_frag[mma_q][mma_kv][j * 2 + 0], s_frag[mma_q][mma_kv][j * 2 + 1]),
++                    max(s_frag[mma_q][mma_kv][j * 2 + 4], s_frag[mma_q][mma_kv][j * 2 + 5]));
++            m[mma_q][j] = max(m[mma_q][j], m_local);
++          }
++          m[mma_q][j] = max(m[mma_q][j], math::shfl_xor_sync(m[mma_q][j], 0x2));
++          m[mma_q][j] = max(m[mma_q][j], math::shfl_xor_sync(m[mma_q][j], 0x1));
++          }
+ 
+           float o_scale = math::ptx_exp2(m_prev * sm_scale - m[mma_q][j] * sm_scale);
+           d[mma_q][j] *= o_scale;
+@@ -3600,6 +3620,15 @@
+                    kv_tile_idx = kv_tile_indices[bx];
+     auto smem = reinterpret_cast<uint8_t*>(&smem_storage);
+     AttentionVariant variant(params, /*batch_idx=*/request_idx, smem);
++    constexpr bool blasst_delayed_v = blasst_uses_delayed_v<KTraits>();
++    constexpr bool blasst_early_k = blasst_uses_early_k<KTraits>();
++    float blasst_pruning_max[NUM_MMA_Q][2];
++#pragma unroll
++    for (uint32_t mq = 0; mq < NUM_MMA_Q; ++mq) {
++      blasst_pruning_max[mq][0] = -math::inf;
++      blasst_pruning_max[mq][1] = -math::inf;
++    }
++
+     const uint32_t qo_len = variant.qo_len, kv_len = variant.kv_len,
+                    window_left = variant.window_left;
+     const uint32_t kv_len_safe = kv_len > 0 ? kv_len : 1;
+@@ -3756,6 +3785,8 @@
+ 
+       const IdType last_indptr = paged_kv.indptr[paged_kv.batch_size];
+ 
++
++      size_t blasst_current_v_offsets[blasst_delayed_v ? NUM_PAGED_KV_OFFSETS : 1];
+       uint32_t packed_page_iter_base =
+           paged_kv.indptr[request_idx] * paged_kv.page_size + chunk_start;
+       if constexpr (KTraits::USE_KV_SHARED_SMEM) {
+@@ -3788,6 +3819,7 @@
+           last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, k_sf_stride_page, k_sf_stride_h,
+           k_sf_stride_n, paged_kv.page_size, paged_kv.indices, 0, chunk_size, warp_idx, lane_idx);
+       cp_async::commit_group();
++      if constexpr (!blasst_delayed_v) {
+       // Shared K/V loads V(0) inside iter 0 after Q.K^T; preloading it would clobber K(0).
+       if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
+         page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data, 0,
+@@ -3798,6 +3830,8 @@
+                                           paged_kv.page_size, paged_kv.indices, 0, chunk_size,
+                                           warp_idx, lane_idx);
+         cp_async::commit_group();
++      }
++
+       }
+ 
+       uint32_t num_iterations_prefix;
+@@ -3865,6 +3899,12 @@
+                        ? (num_iterations_mask - num_iterations_prefix)
+                        : 0)
+                 : 0;
++
++        if constexpr (blasst_delayed_v) {
++#pragma unroll
++          for (uint32_t i = 0; i < NUM_PAGED_KV_OFFSETS; ++i)
++            blasst_current_v_offsets[i] = thr_local_kv_offset_v[i];
++        }
+         const uint32_t next_packed_page_iter_base =
+             packed_page_iter_base + (1 + prefetch_skip_step) * CTA_TILE_KV;
+         if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
+@@ -3889,7 +3929,7 @@
+           }
+         }
+         // Shared K/V serializes loads (no K/V prefetch overlap) -> drain fully.
+-        if constexpr (KTraits::USE_KV_SHARED_SMEM) {
++        if constexpr (KTraits::USE_KV_SHARED_SMEM || blasst_delayed_v) {
+           cp_async::wait_group<0>();
+         } else {
+           cp_async::wait_group<1>();
+@@ -3972,25 +4012,25 @@
+           }
+         }
+ 
+-        // compute m,d states in online softmax
+-        if constexpr (KTraits::USE_VO_SPLIT) {
+-          // VO-split: cross-warp consistent m/d + stage P to p_smem; o_scale is the
+-          // online rescale to apply to o_frag in vosplit_compute_pv below.
+-          vosplit_softmax_store_p<KTraits>(variant, s_frag, m, d, o_scale, &smem_storage,
+-                                           get_warp_idx_kv<KTraits>(tid.z),
+-                                           get_warp_idx_q<KTraits>(tid.y), lane_idx);
+-        } else {
+-          update_mdo_states<KTraits>(variant, s_frag, o_frag, m, d);
+-        }
+-
+-        block.sync();
+-        if constexpr (KTraits::USE_KV_SHARED_SMEM) {
+-          page_produce_kv_on_the_fly<true, KTraits>(
+-              &smem_storage, &v_smem_offset_w, paged_kv.v_data, paged_kv, packed_page_iter_base,
+-              last_indptr, kv_head_idx, iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
++
++        float blasst_max[NUM_MMA_Q][2];
++        const uint32_t blasst_bits = blasst_prepare<KTraits>(
++            variant, s_frag, m, blasst_max, blasst_pruning_max,
++            qo_packed_idx_base, qo_len * group_size, tid);
++        const bool blasst_skip_pv = blasst_bits & 2;
++        our_collect_candidates<KTraits>(variant, s_frag, blasst_skip_pv,
++            qo_packed_idx_base, uint32_t(group_size), kv_idx_base, kv_head_idx, tid);
++        if constexpr (blasst_delayed_v) {
++          if (!blasst_skip_pv) {
++            page_produce_kv<true, KTraits>(
++                &smem_storage, &v_smem_offset_w, paged_kv.v_data,
++                iter * CTA_TILE_KV, blasst_current_v_offsets,
++                chunk_size, warp_idx, lane_idx);
++          }
++          // Commit even an empty V group, preserving the next-K wait ordering.
+           cp_async::commit_group();
+-          cp_async::wait_group<0>();
+-        } else {
++        }
++        if constexpr (blasst_early_k) {
+           page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
+                                           (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
+                                           chunk_size, warp_idx, lane_idx);
+@@ -4000,11 +4040,49 @@
+               k_sf_stride_h, k_sf_stride_n, paged_kv.page_size, paged_kv.indices,
+               (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
+           cp_async::commit_group();
++
++        }
++        // compute m,d states in online softmax
++        if (!blasst_skip_pv) {
++        if constexpr (KTraits::USE_VO_SPLIT) {
++          // VO-split: cross-warp consistent m/d + stage P to p_smem; o_scale is the
++          // online rescale to apply to o_frag in vosplit_compute_pv below.
++          vosplit_softmax_store_p<KTraits>(variant, s_frag, m, d, o_scale, &smem_storage,
++                                           get_warp_idx_kv<KTraits>(tid.z),
++                                           get_warp_idx_q<KTraits>(tid.y), lane_idx);
++        } else {
++          update_mdo_states<KTraits>(variant, s_frag, o_frag, m, d, blasst_max);
++        }
++
++        } // uniform full-block softmax decision
++        if constexpr (!has_blasst_stats_v<AttentionVariant> || KTraits::USE_KV_SHARED_SMEM ||
++                      KTraits::USE_KV_REPACK) {
++          block.sync();
++        }
++        if constexpr (KTraits::USE_KV_SHARED_SMEM) {
++          page_produce_kv_on_the_fly<true, KTraits>(
++              &smem_storage, &v_smem_offset_w, paged_kv.v_data, paged_kv, packed_page_iter_base,
++              last_indptr, kv_head_idx, iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
++          cp_async::commit_group();
++          cp_async::wait_group<0>();
++        } else {
++          if constexpr (!blasst_early_k) {
++          page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
++                                          (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_k,
++                                          chunk_size, warp_idx, lane_idx);
++          page_produce_kv_sf<false, KTraits>(
++              &smem_storage, maybe_k_cache_sf, packed_page_iter_base,
++              last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, k_sf_stride_page,
++              k_sf_stride_h, k_sf_stride_n, paged_kv.page_size, paged_kv.indices,
++              (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
++          cp_async::commit_group();
++          }
+           cp_async::wait_group<1>();
+         }
+         block.sync();
+ 
+         // compute sfm*v
++        if (!blasst_skip_pv) {
+         if constexpr (KTraits::USE_VO_SPLIT) {
+           const uint32_t warp_vo_base =
+               get_warp_idx_kv<KTraits>(tid.z) * KTraits::NUM_MMA_D_VO_PER_WARP;
+@@ -4029,6 +4107,8 @@
+               lane_idx, s_frag, o_frag, d, d_base);
+         }
+ 
++        } // uniform full-block PV decision
++
+         block.sync();
+         if constexpr (KTraits::USE_KV_SHARED_SMEM) {
+           page_produce_kv_on_the_fly<false, KTraits>(
+@@ -4037,7 +4117,7 @@
+               chunk_size, warp_idx, lane_idx);
+           cp_async::commit_group();
+           packed_page_iter_base = next_packed_page_iter_base;
+-        } else {
++        } else if constexpr (!blasst_delayed_v) {
+           page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data,
+                                          (iter + 1) * CTA_TILE_KV, thr_local_kv_offset_v,
+                                          chunk_size, warp_idx, lane_idx);
+@@ -4411,7 +4491,11 @@
+   // minimum *valid* tile rather than NUM_MMA_KV=1.
+   constexpr uint32_t kMinValidMmaKV =
+       (sizeof(DTypeKV) == 1 && NUM_WARPS_Q > 2) ? (NUM_WARPS_Q / 2) : 1;
+-  const int num_ctas_per_sm =
++  uint32_t blasst_requested_kv_tiles = 0;
++  if constexpr (has_blasst_stats_v<AttentionVariant>) {
++    blasst_requested_kv_tiles = params.blasst_mma_kv;
++  }
++  const int num_ctas_per_sm = blasst_requested_kv_tiles ? 1 :
+       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV) ? 2 : 1;
+   const int max_smem_per_threadblock =
+       min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
+@@ -4433,8 +4517,15 @@
+     FLASHINFER_ERROR(err_msg.str());
+   }
+ 
++  const uint32_t blasst_max_tiles =
++      min(static_cast<uint32_t>(max_num_mma_kv_smem), max_num_mma_kv_reg);
++  if (blasst_requested_kv_tiles > blasst_max_tiles) {
++    FLASHINFER_ERROR("Requested BLASST KV tile exceeds shared-memory/register budget");
++  }
++  const uint32_t blasst_selected_tiles =
++      blasst_requested_kv_tiles ? blasst_requested_kv_tiles : blasst_max_tiles;
+   DISPATCH_NUM_MMA_KV(
+-      min(static_cast<uint32_t>(max_num_mma_kv_smem), max_num_mma_kv_reg), NUM_MMA_KV, {
++      blasst_selected_tiles, NUM_MMA_KV, {
+         using KTraits =
+             KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
+                          NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKV, DTypeO,

@@ -1,0 +1,8 @@
+{
+  "model_id": "Qwen/Qwen3-4B",
+  "model_revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "dataset_id": "ccdv/govreport-summarization",
+  "dataset_revision": "4e21184e01ae8017e2c036e180fe5e541fef60a0",
+  "dataset_split": "test",
+  "dataset_examples": 973
+}
